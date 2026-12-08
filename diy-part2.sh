@@ -16,7 +16,3 @@ sed -i 's/LEDE/OpenWrt-'"$(date -d "now" +%Y-%m-%d)"'/g' package/base-files/luci
 
 sed -i 's/192.168.1.1/192.168.11.12/g' package/base-files/files/bin/config_generate
 sed -i 's/LEDE/OpenWrt-'"$(date -d "now" +%Y-%m-%d)"'/g' package/base-files/files/bin/config_generate
-
-# 替换新版 golang 工具链以支持编译新版 mihomo / sing-box
-rm -rf feeds/packages/lang/golang
-git clone --depth 1 https://github.com/sbwml/packages_lang_golang -b 23.x feeds/packages/lang/golang
