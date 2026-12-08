@@ -75,15 +75,11 @@ jobs:
             $GITHUB_WORKSPACE/$DIY_P1_SH
           fi
 
-      - name: Update feeds and upgrade Golang
+      - name: Update feeds and Install feeds
         run: |
           cd openwrt
           ./scripts/feeds update -a
-          rm -rf feeds/packages/lang/golang
-          git clone --depth 1 https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
-
-      - name: Install feeds
-        run: cd openwrt && ./scripts/feeds install -a
+          ./scripts/feeds install -a
 
       - name: Load custom configuration
         run: |
@@ -108,11 +104,10 @@ jobs:
         id: compile
         run: |
           cd openwrt
-          export GOPROXY=https://proxy.golang.org,direct
           echo -e "$(nproc) thread compile"
           if ! make -j$(nproc); then
-            echo "========== 多线程编译失败，正在单线程输出 mihomo 详细报错 =========="
-            make package/feeds/helloworld/mihomo/compile V=sc
+            echo "========== 多线程编译失败，正在单线程输出 详细报错 =========="
+            make -j1 V=sc
             exit 1
           fi
           echo "status=success" >> $GITHUB_OUTPUT
