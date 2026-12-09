@@ -51,10 +51,28 @@ jobs:
           sudo chown $USER:$GROUPS /mnt/workdir
           sudo ln -s /mnt/workdir /workdir
 
+      - name: Show runner hardware & system info
+        run: |
+          echo "==================== 编译机器配置信息 ===================="
+          CPU_MODEL=$(grep -m 1 'model name' /proc/cpuinfo | cut -d ':' -f2 | xargs)
+          CPU_CORES=$(nproc)
+          OS_INFO=$(grep PRETTY_NAME /etc/os-release | cut -d '"' -f2)
+          KERNEL_VER=$(uname -r)
+          echo "操作系统 : ${OS_INFO} (${KERNEL_VER})"
+          echo "CPU 型号 : ${CPU_MODEL}"
+          echo "CPU 核心 : ${CPU_CORES} 核"
+          echo "------------------------------------------------------------"
+          echo "内存与 Swap 状态:"
+          free -h
+          echo "------------------------------------------------------------"
+          echo "磁盘挂载与可用空间:"
+          df -hT / /mnt
+          echo "============================================================"
+          echo "RUNNER_SUMMARY=${CPU_MODEL} (${CPU_CORES} vCPU) | ${OS_INFO}" >> $GITHUB_ENV
+
       - name: Clone source code
         working-directory: /workdir
         run: |
-          df -hT $PWD
           git clone --depth 1 $REPO_URL -b $REPO_BRANCH openwrt
           ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
@@ -100,12 +118,15 @@ jobs:
         run: |
           cd openwrt
           export GOPROXY=https://proxy.golang.org,direct
-          echo -e "$(nproc) thread compile"
+          START_TIME=$(date +%s)
+          echo -e "$(nproc) thread compile started at $(date '+%Y-%m-%d %H:%M:%S')"
           if ! make -j$(nproc); then
             echo "========== 多线程编译失败，正在单线程输出详细报错 =========="
-            make -j1 V=sc
+            make -j1 V=sc 2>&1 | tail -n 100
             exit 1
           fi
+          END_TIME=$(date +%s)
+          echo "COMPILE_DURATION=$(( (END_TIME - START_TIME) / 60 )) 分钟" >> $GITHUB_ENV
           echo "status=success" >> $GITHUB_OUTPUT
           grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
           [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
@@ -113,7 +134,7 @@ jobs:
 
       - name: Check space usage
         if: (!cancelled())
-        run: df -hT
+        run: df -hT / /mnt
 
       - name: Organize files
         id: organize
@@ -136,7 +157,11 @@ jobs:
         if: steps.organize.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true'
         run: |
           echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
-          echo "ZWRT Firmware for ZTE F7005MV3 (zx279133)" > release.txt
+          {
+            echo "### ZWRT Firmware for ZTE F7005MV3 (zx279133)"
+            echo "- **编译环境:** ${RUNNER_SUMMARY}"
+            echo "- **编译耗时:** ${COMPILE_DURATION}"
+          } > release.txt
           echo "status=success" >> $GITHUB_OUTPUT
 
       - name: 发布固件至Release
