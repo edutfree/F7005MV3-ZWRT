@@ -1,0 +1,138 @@
+name: Build-zte-f7005mv3
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+
+env:
+  REPO_URL: https://github.com/fxfall/ZWRT
+  REPO_BRANCH: master
+  CONFIG_FILE: zte.config
+  UPLOAD_RELEASE: true
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Initialize environment & show runner info
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext git gperf haveged help2man \
+            intltool libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool lrzsz mkisofs \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pyelftools python3-setuptools rsync \
+            squashfs-tools swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
+          sudo timedatectl set-timezone "$TZ"
+          sudo mkdir -p /workdir && sudo chown $USER:$GROUPS /workdir
+
+          echo "==================== 编译机器配置信息 ===================="
+          CPU_MODEL=$(grep -m 1 'model name' /proc/cpuinfo | cut -d ':' -f2 | xargs)
+          CPU_CORES=$(nproc)
+          OS_INFO=$(grep PRETTY_NAME /etc/os-release | cut -d '"' -f2)
+          echo "系统环境 : ${OS_INFO} ($(uname -r))"
+          echo "处理器   : ${CPU_MODEL} (${CPU_CORES} 核)"
+          echo "内存 / 磁盘: $(free -h | awk '/Mem:/ {print $2}') 内存 | $(df -h / | awk 'NR==2 {print $4}') 可用空间"
+          echo "============================================================"
+          echo "RUNNER_SUMMARY=${CPU_MODEL} (${CPU_CORES} vCPU) | ${OS_INFO}" >> $GITHUB_ENV
+
+      - name: Clone source & prepare feeds
+        run: |
+          git clone --depth 1 $REPO_URL -b $REPO_BRANCH /workdir/openwrt
+          ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+          cd openwrt
+          [ -e $GITHUB_WORKSPACE/feeds.conf.default ] && cp -f $GITHUB_WORKSPACE/feeds.conf.default feeds.conf.default
+          if [ -e $GITHUB_WORKSPACE/diy-part1.sh ]; then
+            chmod +x $GITHUB_WORKSPACE/diy-part1.sh
+            $GITHUB_WORKSPACE/diy-part1.sh
+          fi
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: zwrt-ccache-${{ hashFiles('zte.config') }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-${{ hashFiles('zte.config') }}-
+            zwrt-ccache-
+
+      - name: Load config & download packages
+        run: |
+          cd openwrt
+          [ -e $GITHUB_WORKSPACE/files ] && cp -rf $GITHUB_WORKSPACE/files files
+          [ -e $GITHUB_WORKSPACE/$CONFIG_FILE ] && cp -f $GITHUB_WORKSPACE/$CONFIG_FILE .config
+          if [ -e $GITHUB_WORKSPACE/diy-part2.sh ]; then
+            chmod +x $GITHUB_WORKSPACE/diy-part2.sh
+            $GITHUB_WORKSPACE/diy-part2.sh
+          fi
+          # 自动开启 ccache 支持并限制最大缓存容量为 680MB，避免体积膨胀
+          grep -q "^CONFIG_CCACHE=y" .config || echo "CONFIG_CCACHE=y" >> .config
+          ccache -M 680M
+          ccache -z
+          make defconfig
+          make download -j8
+          find dl -size -1024c -exec rm -f {} +
+
+      - name: Compile firmware
+        id: compile
+        run: |
+          cd openwrt
+          START_TIME=$(date +%s)
+          echo "$(nproc) 线程开始编译: $(date '+%Y-%m-%d %H:%M:%S')"
+          if ! make -j$(nproc); then
+            echo "========== 多线程编译失败，正在单线程输出详细报错 =========="
+            make -j1 V=sc 2>&1 | tail -n 100
+            exit 1
+          fi
+          echo "==================== ccache 命中统计 ===================="
+          ccache -s
+          echo "========================================================="
+          echo "COMPILE_DURATION=$(( ($(date +%s) - START_TIME) / 60 )) 分钟" >> $GITHUB_ENV
+          DEVICE_RAW=$(grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/')
+          [ -n "$DEVICE_RAW" ] && echo "DEVICE_NAME=_${DEVICE_RAW}" >> $GITHUB_ENV
+          echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+          echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
+          cd bin/targets/*/* && rm -rf packages  && ls -a
+          echo "FIRMWARE=$PWD" >> $GITHUB_ENV
+          echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2.1.0
+        if: steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          files: ${{ env.FIRMWARE }}/*
+          name: ZWRT${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+          tag_name: ${{ steps.compile.outputs.release_tag }}
+          body: |
+            ### ZWRT Firmware for ZTE F7005MV3 (zx279133)
+            - **编译环境:** ${{ env.RUNNER_SUMMARY }}
+            - **编译耗时:** ${{ env.COMPILE_DURATION }}
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@main
+        with:
+          retain_days: 0
+          keep_minimum_runs: 3
+
+      - name: Remove old Releases
+        uses: dev-drprasad/delete-older-releases@master
+        if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+        with:
+          keep_latest: 3
+          delete_tags: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
